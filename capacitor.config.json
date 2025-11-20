@@ -1,0 +1,16 @@
+{
+  "appId": "com.dmos.app",
+  "appName": "DM OS",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "DMSecureStorage": {
+      "enabled": true
+    },
+    "DMAgentTools": {
+      "enabled": true
+    }
+  }
+}
