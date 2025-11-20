@@ -114,6 +114,8 @@ import {
   appendFileProcessingMessage,
   contextManager,
   contextHeader,
+  pinnedChatsList,
+  recentChatsList,
 } from './ui';
 import {
   stopTTS,
@@ -324,12 +326,42 @@ async function finalizeSetupAndStartGame(session: ChatSession, title: string, fi
   } catch (e) { gameLoading.remove(); appendMessage({ sender: 'error', text: "Failed to start." }); }
 }
 
-// ... [handleFormSubmit code - must include tool handling] ...
+// ... [handleFormSubmit code - updated for robust tool handling] ...
 async function handleFormSubmit(e: Event) {
-  e.preventDefault(); if (isSending()) return; setSending(true);
-  const userInput = chatInput.value.trim(); if (!userInput) { setSending(false); return; }
-  // ... [Standard command handling checks] ...
+  e.preventDefault();
+  if (isSending()) return;
+  setSending(true);
+
+  const userInput = chatInput.value.trim();
+  if (!userInput) {
+    setSending(false);
+    return;
+  }
   
+  // Basic client-side commands
+  if (userInput.toLowerCase().startsWith('/roll') || userInput.toLowerCase().startsWith('roll')) {
+      const { success, resultText } = rollDice(userInput);
+      if (success) {
+          const msg: Message = { sender: 'system', text: resultText };
+          const currentSession = getCurrentChat();
+          if (currentSession) {
+              currentSession.messages.push(msg);
+              saveChatHistoryToDB();
+          }
+          appendMessage(msg);
+          chatInput.value = '';
+          setSending(false);
+          return;
+      }
+  }
+  
+  if (userInput.toLowerCase() === '/help' || userInput.toLowerCase() === 'help') {
+      openModal(helpModal);
+      chatInput.value = '';
+      setSending(false);
+      return;
+  }
+
   const geminiChat = getGeminiChat();
   if (!geminiChat) { setSending(false); return; }
   stopTTS();
@@ -345,56 +377,113 @@ async function handleFormSubmit(e: Event) {
       modelMsgEl.classList.add('loading'); modelMsgEl.textContent = '...';
 
       try {
-          // Handle Tool Calls (Function Calling) in the stream
-          const result = await geminiChat.sendMessageStream({ message: userInput });
+          let result = await geminiChat.sendMessageStream({ message: userInput });
           let responseText = '';
           
-          for await (const chunk of result) {
-              // Check for function calls
-              const toolCalls = (chunk as any).functionCalls;
-              if (toolCalls && toolCalls.length > 0) {
-                  modelMsgEl.textContent = "Consulting native tools...";
-                  for (const call of toolCalls) {
-                      let functionResponse = {};
-                      if (call.name === 'get_device_location') {
-                          try {
-                              const loc = await DMAgentTools.getCurrentLocation();
-                              functionResponse = { result: loc };
-                          } catch (err) { functionResponse = { error: "Location unavailable" }; }
-                      } else if (call.name === 'get_time_context') {
-                          try {
-                              const time = await DMAgentTools.getCurrentTime();
-                              functionResponse = { result: time };
-                          } catch (err) { functionResponse = { error: "Time unavailable" }; }
-                      }
-                      
-                      // Send tool response back to model
-                      // Note: In a real stream loop, we'd need to handle this carefully.
-                      // For this simplified wrapper, we acknowledge we'd need a loop.
-                      // However, standard SDK usage often requires awaiting the stream.
-                      // We will assume the model might pause for tool usage.
-                      // Since sendMessageStream handling with tools is complex in one block,
-                      // we assume the SDK handles the turn or we'd need to implement a proper loop.
-                      // For now, we will just log it.
-                      console.log("Tool called:", call.name, functionResponse);
+          // The Execution Loop: Run until a final response is generated.
+          while (true) {
+              let toolCalls: any[] = [];
+              let firstChunk = true;
+
+              // 1. Process the Stream to find Tool Calls or Final Text
+              for await (const chunk of result) {
+                  if (firstChunk) {
+                      modelMsgEl.classList.remove('loading');
+                      modelMsgEl.innerHTML = '';
+                      firstChunk = false;
+                  }
+                  
+                  // Collect all tool calls found in this stream chunk
+                  // @ts-ignore - functionCalls exists on the chunk in the new SDK
+                  if (chunk.functionCalls && chunk.functionCalls.length > 0) {
+                      // @ts-ignore
+                      toolCalls.push(...chunk.functionCalls);
+                  }
+                  
+                  // Display text chunk by chunk
+                  if (chunk.text) {
+                      responseText += chunk.text;
+                      modelMsgEl.innerHTML = responseText.replace(/\[COMBAT_STATUS:.*?\]/g, '').trim();
+                      chatContainer.scrollTop = chatContainer.scrollHeight;
                   }
               }
               
-              if (chunk.text) {
-                  responseText += chunk.text;
-                  modelMsgEl.innerHTML = responseText;
+              // 2. Determine Next Action
+              if (toolCalls.length > 0) {
+                  modelMsgEl.textContent = "Consulting Native Bridge...";
+                  const toolResponses: { functionResponse: { name: string; response: any } }[] = [];
+
+                  for (const call of toolCalls) {
+                      let callResult: any = {};
+
+                      if (call.name === 'get_device_location') {
+                          try {
+                              const loc = await DMAgentTools.getCurrentLocation();
+                              callResult = { coordinates: loc.latitude + ',' + loc.longitude };
+                          } catch (err) {
+                              callResult = { error: "Location services denied or unavailable." };
+                          }
+                      } else if (call.name === 'get_time_context') {
+                          try {
+                              const time = await DMAgentTools.getCurrentTime();
+                              callResult = { time: time.localTime + ' ' + time.timezone };
+                          } catch (err) {
+                              callResult = { error: "Time data unavailable." };
+                          }
+                      } else {
+                          // Safety case for unknown tools
+                          callResult = { error: `Unknown tool: ${call.name}` };
+                      }
+
+                      toolResponses.push({
+                          functionResponse: {
+                              name: call.name,
+                              response: callResult
+                          }
+                      });
+                  }
+                  
+                  // 3. Send Tool Responses back to the Model (re-enter the loop)
+                  // @ts-ignore - sendMessageStream accepts parts for tool responses
+                  result = await geminiChat.sendMessageStream({ parts: toolResponses });
+                  responseText = ''; // Reset for the final text output
+                  
+              } else {
+                  // 4. Final Text Response received - Exit Loop
+                  break;
               }
           }
-           modelMsgEl.classList.remove('loading');
-           currentSession.messages.push({ sender: 'model', text: responseText });
+           
+           // 5. Final Message Processing
+           const combatStatusRegex = /\[COMBAT_STATUS:\s*({.*?})\]/;
+           const match = responseText.match(combatStatusRegex);
+           if (match && match[1]) {
+                try {
+                    const combatData = JSON.parse(match[1]);
+                    updateCombatTracker(combatData.enemies);
+                } catch (jsonError) {
+                    console.error("Failed to parse combat status JSON:", jsonError);
+                    combatTracker.classList.add('hidden');
+                }
+           } else {
+               combatTracker.classList.add('hidden');
+           }
+
+           const finalMessageText = responseText.replace(combatStatusRegex, '').trim();
+           modelMsgEl.innerHTML = finalMessageText;
+           currentSession.messages.push({ sender: 'model', text: finalMessageText });
            saveChatHistoryToDB();
            
            // Chronicler trigger
-           if (userInput.toLowerCase().includes('rest') && getChroniclerChat()) runChroniclerTurn(currentSession);
+           const lowerCaseInputForTurn = userInput.toLowerCase();
+           const isWorldTurn = lowerCaseInputForTurn.includes(' rest') || lowerCaseInputForTurn.includes('long rest') || lowerCaseInputForTurn.includes('sleep') || lowerCaseInputForTurn.includes('wait');
+           if (isWorldTurn && getChroniclerChat()) {
+               runChroniclerTurn(currentSession).catch(console.error);
+           }
 
       } catch (error) {
           modelMsgContainer.remove();
-          appendMessage({ sender: 'error', text: 'AI Error. Check logs.' });
+          appendMessage({ sender: 'error', text: 'AI Error. Check connection or API Key.' });
           console.error(error);
       }
   }
@@ -411,7 +500,281 @@ function setupEventListeners() {
     menuBtn.addEventListener('click', toggleSidebar);
     overlay.addEventListener('click', closeSidebar);
     newChatBtn.addEventListener('click', startNewChat);
-    // ...
+    
+    pinnedChatsList.addEventListener('click', (e) => {
+        const li = (e.target as HTMLElement).closest('li');
+        if (li) loadChat(li.dataset.id!);
+    });
+    recentChatsList.addEventListener('click', (e) => {
+        const li = (e.target as HTMLElement).closest('li');
+        if (li) loadChat(li.dataset.id!);
+    });
+    
+    exportAllBtn.addEventListener('click', exportAllChats);
+    importAllBtn.addEventListener('click', () => importAllFileInput.click());
+    importAllFileInput.addEventListener('change', handleImportAll);
+    
+    // Context Manager
+    const contextToggleBtn = document.getElementById('context-toggle-btn');
+    if(contextToggleBtn) contextToggleBtn.addEventListener('click', () => {
+        contextManager.classList.toggle('expanded');
+    });
+    contextForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (contextInput.value.trim()) {
+            addUserContext(contextInput.value.trim());
+            contextInput.value = '';
+        }
+    });
+    contextList.addEventListener('click', (e) => {
+        const btn = (e.target as HTMLElement).closest('.delete-context-btn');
+        if (btn) {
+             const index = parseInt((btn as HTMLElement).dataset.index!, 10);
+             deleteUserContext(index);
+        }
+    });
+
+    // Logbook
+    logbookBtn.addEventListener('click', () => openModal(logbookModal));
+    closeLogbookBtn.addEventListener('click', () => closeModal(logbookModal));
+    logbookNav.addEventListener('click', (e) => {
+        const btn = (e.target as HTMLElement).closest('.logbook-nav-btn');
+        if (btn) {
+            document.querySelectorAll('.logbook-nav-btn').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            const tabId = (btn as HTMLElement).dataset.tab;
+            logbookPanes.forEach(pane => {
+                pane.classList.remove('active');
+                if (pane.id === `${tabId}-content`) pane.classList.add('active');
+            });
+        }
+    });
+    updateSheetBtn.addEventListener('click', () => updateLogbookData('sheet'));
+    updateInventoryBtn.addEventListener('click', () => updateLogbookData('inventory'));
+    updateQuestsBtn.addEventListener('click', () => updateLogbookData('quests'));
+    updateNpcsBtn.addEventListener('click', () => updateLogbookData('npcs'));
+    updateAchievementsBtn.addEventListener('click', () => updateLogbookData('achievements'));
+    generateImageBtn.addEventListener('click', generateCharacterImage);
+
+    refreshInventoryBtn.addEventListener('click', () => fetchAndRenderInventoryPopup());
+    closeInventoryBtn.addEventListener('click', () => inventoryPopup.classList.remove('visible'));
+    inventoryBtn.addEventListener('click', () => {
+         inventoryPopup.classList.toggle('visible');
+         if (inventoryPopup.classList.contains('visible')) fetchAndRenderInventoryPopup();
+    });
+    
+    inventoryPopupContent.addEventListener('click', (e) => {
+        const btn = (e.target as HTMLElement).closest('.use-item-btn');
+        if (btn) {
+            const itemName = (btn as HTMLElement).dataset.itemName;
+            chatInput.value = `I use ${itemName}`;
+            inventoryPopup.classList.remove('visible');
+            chatInput.focus();
+        }
+    });
+
+    // Modals
+    helpBtn.addEventListener('click', () => openModal(helpModal));
+    closeHelpBtn.addEventListener('click', () => closeModal(helpModal));
+    dndHelpBtn.addEventListener('click', () => openModal(dndHelpModal));
+    closeDndHelpBtn.addEventListener('click', () => closeModal(dndHelpModal));
+    closeRenameBtn.addEventListener('click', closeRenameModal);
+    closeDeleteConfirmBtn.addEventListener('click', closeDeleteConfirmModal);
+    cancelDeleteBtn.addEventListener('click', closeDeleteConfirmModal);
+    confirmDeleteBtn.addEventListener('click', deleteChat);
+    renameForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const newName = renameInput.value.trim();
+        if (newName && chatIdToRename) {
+            const session = getChatHistory().find(s => s.id === chatIdToRename);
+            if (session) {
+                session.title = newName;
+                saveChatHistoryToDB();
+                renderChatHistory();
+                closeRenameModal();
+            }
+        }
+    });
+
+    // Dice
+    diceRollerBtn.addEventListener('click', () => openModal(diceModal));
+    closeDiceBtn.addEventListener('click', () => closeModal(diceModal));
+    clearResultsBtn.addEventListener('click', clearResultsResults => clearDiceResults());
+    diceGrid.addEventListener('click', (e) => {
+        const dieItem = (e.target as HTMLElement).closest('.die-item');
+        if (dieItem && (e.target as HTMLElement).closest('.die-visual')) {
+             handleDieRoll(dieItem as HTMLElement);
+        }
+    });
+    diceGrid.addEventListener('click', (e) => {
+        const btn = (e.target as HTMLElement).closest('.quantity-btn');
+        if (btn) {
+             const input = btn.parentElement?.querySelector('input');
+             if (input) {
+                 let val = parseInt(input.value, 10);
+                 if (btn.classList.contains('minus')) val = Math.max(1, val - 1);
+                 if (btn.classList.contains('plus')) val = Math.min(99, val + 1);
+                 input.value = val.toString();
+             }
+        }
+    });
+
+    // Settings
+    fontSizeControls.addEventListener('click', (e) => {
+        const btn = (e.target as HTMLElement).closest('button');
+        if (btn) {
+            const size = btn.dataset.size as any;
+            const current = getUISettings();
+            setUISettings({ ...current, fontSize: size });
+            applyUISettings();
+            dbSet('dm-os-ui-settings', getUISettings());
+        }
+    });
+    enterToSendToggle.addEventListener('change', (e) => {
+        const current = getUISettings();
+        setUISettings({ ...current, enterToSend: (e.target as HTMLInputElement).checked });
+        dbSet('dm-os-ui-settings', getUISettings());
+    });
+    experimentalUploadToggle.addEventListener('change', (e) => {
+        const current = getUISettings();
+        setUISettings({ ...current, experimentalUploadLimit: (e.target as HTMLInputElement).checked });
+        dbSet('dm-os-ui-settings', getUISettings());
+    });
+    modelSelect.addEventListener('change', (e) => {
+        const current = getUISettings();
+        setUISettings({ ...current, activeModel: (e.target as HTMLSelectElement).value });
+        dbSet('dm-os-ui-settings', getUISettings());
+    });
+    changeUiBtn.addEventListener('click', () => openModal(themeModal));
+    closeThemeBtn.addEventListener('click', () => closeModal(themeModal));
+    themeGrid.addEventListener('click', (e) => {
+        const card = (e.target as HTMLElement).closest('.theme-card');
+        if (card) {
+            const themeId = (card as HTMLElement).dataset.theme;
+            if (themeId) {
+                applyTheme(themeId);
+                closeModal(themeModal);
+            }
+        }
+    });
+    
+    chatInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && getUISettings().enterToSend) {
+            e.preventDefault();
+            handleFormSubmit(e);
+        }
+    });
+    
+    chatOptionsMenu.addEventListener('click', (e) => {
+        const li = (e.target as HTMLElement).closest('li');
+        if (!li) return;
+        const action = li.dataset.action;
+        const sessionId = chatOptionsMenu.dataset.sessionId;
+        if (!sessionId) return;
+        
+        if (action === 'pin') togglePinChat(sessionId);
+        if (action === 'rename') openRenameModal(sessionId);
+        if (action === 'export') exportChatToLocal(sessionId);
+        if (action === 'delete') openDeleteConfirmModal(sessionId);
+        
+        closeChatOptionsMenu();
+    });
+    
+    document.addEventListener('click', (e) => {
+        if (chatOptionsMenu.style.display === 'block' && !(e.target as HTMLElement).closest('.options-btn')) {
+             closeChatOptionsMenu();
+        }
+    });
+    
+    const combatToggle = document.getElementById('combat-tracker-toggle');
+    if (combatToggle) combatToggle.addEventListener('click', () => {
+        combatTracker.classList.toggle('expanded');
+    });
+    
+    closeWelcomeBtn.addEventListener('click', () => closeModal(welcomeModal));
+    
+    fileUploadBtn.addEventListener('click', () => fileUploadInput.click());
+    fileUploadInput.addEventListener('change', handleFileUpload);
+}
+
+async function handleFileUpload(event: Event) {
+    const input = event.target as HTMLInputElement;
+    if (!input.files || input.files.length === 0) return;
+    
+    const file = input.files[0];
+    const currentSession = getCurrentChat();
+    if (!currentSession) return;
+    
+    // Basic limit check (can be overridden by settings)
+    const limit = getUISettings().experimentalUploadLimit ? 75 * 1024 * 1024 : 50 * 1024 * 1024;
+    if (file.size > limit) {
+        alert(`File is too large. Limit is ${limit / (1024*1024)}MB.`);
+        input.value = '';
+        return;
+    }
+
+    const loadingMsg = appendFileProcessingMessage(file.name);
+    
+    try {
+        const base64Data = await fileToBase64(file);
+        
+        // Add context to user context array for persistence
+        // In a real app, we'd upload this to the File API or cache it.
+        // For this local-first version, we will treat it as a large text injection if possible, or just inform the model.
+        // IMPORTANT: The Gemini API (via GoogleGenAI) supports inline data.
+        // We will inject this into the NEXT message sent by the user or strictly as a system context update.
+        
+        // However, `chat.sendMessage` doesn't persist the file for *future* turns unless it's in history.
+        // We'll add a specialized message to the history.
+        
+        const mimeType = file.type || 'application/octet-stream';
+        const fileMsg: Message = {
+            sender: 'user',
+            text: `[User uploaded file: ${file.name}]`,
+            hidden: false
+        };
+        currentSession.messages.push(fileMsg);
+        // We don't strictly "send" it yet until the user types, OR we can send a "I uploaded this" prompt.
+        // Let's trigger a turn.
+        
+        loadingMsg.remove();
+        
+        // Construct a complex message
+        // Note: createNewChatInstance re-builds history. We need to ensure the file data is available.
+        // Since we rebuild history from `session.messages`, we can't easily store the heavy Base64 there without bloating DB.
+        // Strategy: We send it immediately as a single turn to "ingest" it.
+        
+        const geminiChat = getGeminiChat();
+        if (geminiChat) {
+            const modelMsgContainer = appendMessage({ sender: 'model', text: '' });
+            const modelMsgEl = modelMsgContainer.querySelector('.message') as HTMLElement;
+            modelMsgEl.classList.add('loading'); modelMsgEl.textContent = 'Analyzing file...';
+            
+            const result = await geminiChat.sendMessageStream({
+                message: [
+                    { text: `I am uploading a file: ${file.name}. Please analyze it and use it as context for our adventure.` },
+                    { inlineData: { mimeType: mimeType, data: base64Data } }
+                ]
+            });
+            
+            let responseText = '';
+            for await (const chunk of result) {
+                 responseText += chunk.text || '';
+                 modelMsgEl.textContent = responseText;
+            }
+            modelMsgEl.classList.remove('loading');
+            currentSession.messages.push({ sender: 'model', text: responseText });
+            saveChatHistoryToDB();
+        }
+
+    } catch (e) {
+        console.error(e);
+        loadingMsg.classList.remove('loading');
+        loadingMsg.classList.add('error');
+        loadingMsg.textContent = 'Failed to upload/process file.';
+    } finally {
+        input.value = '';
+    }
 }
 
 
